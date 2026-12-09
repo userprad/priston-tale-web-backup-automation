@@ -29,11 +29,11 @@ O destino usa uma branch própria `backup-control` como página inicial, com `RE
 
 Os nomes originais são codificados reversivelmente: `%` vira `%25`, e `/` vira `%2F`. Assim, a troca de `foo` por `foo/bar` não causa conflito e permite manter ambos. Os commits, árvores, blobs e objetos de tag originais não são reescritos; somente os nomes das referências recebem prefixo/codificação. Exemplo: `main` vira `source/main` e `feature/x` vira `source/feature%2Fx`.
 
-As referências excluídas na origem permanecem na última ponta observada. Force pushes e tags substituídas atualizam `source/`, preservando as versões anteriores em `history/`. Não se usa `push --mirror` ou exclusão de referências no destino.
+As referências excluídas na origem permanecem na última ponta observada. Force pushes e tags substituídas atualizam `source/`, preservando as versões anteriores em `history/`. Não se usa `push --mirror`. Referências `source/` e `history/` nunca são excluídas pela sincronização.
 
 A publicação usa uma transação `git push --atomic`, com `--force-with-lease` por referência. As âncoras históricas, os ponteiros atuais e o novo registro são publicados juntos, ou nenhum deles é alterado. Uma indisponibilidade, origem vazia, falha de fetch ou rejeição de push não altera o registro de sucesso. Lotes técnicos já transferidos podem permanecer após uma falha, sem substituir o backup anterior. A próxima execução retenta naturalmente; não há loop de tentativas custoso.
 
-Antes da publicação é feita verificação de conectividade dos objetos. Depois, os IDs remotos são conferidos. Quando não há mudanças, apenas a origem, os ponteiros e o último registro pequeno são consultados; o conteúdo de vários GB não é baixado novamente.
+Antes da publicação é feita verificação de conectividade dos objetos. Depois, os IDs remotos são conferidos. Quando não há mudanças, apenas a origem, os ponteiros e o último registro pequeno são consultados; o conteúdo de vários GB não é baixado novamente. Tags técnicas temporárias `backup-transfer/<SHA>` identificam os blobs dos lotes diretamente durante o push, para reaproveitá-los mesmo sob caminhos diferentes. Somente essas tags técnicas são removidas depois da publicação validada; falhas de limpeza são retentadas, mantendo o backup válido.
 
 ## Restauração
 
@@ -66,7 +66,7 @@ Uma única cópia na mesma plataforma não protege contra exclusão da conta, ex
 
 ## Diagnóstico e manutenção
 
-Consulte o resultado em Actions. Os logs são públicos e mostram apenas contagens/etapas; o stderr Git privado não é publicado. O registro privado `state.json` só muda após nova captura.
+Consulte o resultado em Actions. Os logs são públicos e mostram apenas contagens/etapas; o stderr Git privado não é publicado. O registro privado `state.json` só muda após nova captura. Falhas de publicação tentam guardar detalhes na branch privada `backup-diagnostics`, sem alterar as referências capturadas.
 
 | Etapa com falha | Ação |
 | --- | --- |
@@ -94,4 +94,4 @@ Requer Node e Git com Git LFS instalado:
 node --test tests/sync.test.mjs
 ```
 
-O teste usa repositórios temporários e verifica cópia completa, tags anotadas, reescrita de histórico, exclusões, conflito de nomes, proteção de metadados, falha atômica, recuperação, idempotência, origem indisponível e bloqueio seguro de LFS. Nenhum teste escreve no repositório original.
+O teste usa repositórios temporários e verifica cópia completa, tags anotadas, reescrita de histórico, exclusões, conflito de nomes, proteção de metadados, falha atômica, recuperação, idempotência, origem indisponível e bloqueio seguro de LFS. O servidor de teste limita cada pack a 32 KiB, abaixo dos dados totais, para verificar o reaproveitamento dos lotes. Nenhum teste escreve no repositório original.

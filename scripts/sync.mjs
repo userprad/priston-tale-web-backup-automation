@@ -47,9 +47,23 @@ function report(message) {
   console.log(message);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, message + '\n');
 }
+function cleanupTechnical(remote) {
+  const technical = Object.keys(remote).filter(ref => /^refs\/tags\/backup-transfer\/[0-9a-f]{40}$/.test(ref));
+  try {
+    for (let i = 0; i < technical.length; i += 100) {
+      const batch = technical.slice(i, i + 100);
+      git(['push', '--quiet', '--atomic', ...batch.map(ref => `--force-with-lease=${ref}:${remote[ref]}`),
+        'backup', ...batch.map(ref => ':' + ref)]);
+    }
+  } catch { report('Backup íntegro; limpeza de referências técnicas será repetida na próxima execução.'); }
+}
 try {
   git(['init', '--bare', '--quiet', dir]);
   git(['config', 'gc.auto', '0']);
+  // Exhaustive object reachability is essential: seed trees use object IDs as
+  // filenames, while source trees use their original paths. Sparse packing can
+  // otherwise resend identical blobs under these unrelated paths.
+  git(['config', 'pack.useSparse', 'false']);
   git(['remote', 'add', 'source', config.source]);
   git(['remote', 'add', 'backup', config.destination]);
   stage = 'reading-source';
@@ -68,6 +82,7 @@ try {
     const m = mapping(ref); return remote[m.latest] === oid && remote[m.archive(oid)] === oid;
   });
   if (previous?.digest === digest(advertised) && intact) {
+    cleanupTechnical(remote);
     report('Origem acessível e sem alterações; referências do último backup verificadas.');
   } else {
     stage = 'fetching-backup';
@@ -96,7 +111,8 @@ try {
     const blobs = sizes.split('\n').filter(Boolean).map(l => l.split(' '))
       .filter(([, type]) => type === 'blob').map(([oid, , size]) => ({ oid, size: Number(size) }));
     const batchSize = test ? Number(process.env.BACKUP_TEST_BATCH || 268435456) : 268435456;
-    if (blobs.reduce((n, b) => n + b.size, 0) > batchSize * 3) {
+    const totalBlobBytes = blobs.reduce((n, b) => n + b.size, 0);
+    if (totalBlobBytes > batchSize * 3) {
       stage = 'seeding-large-import';
       let parent = remote['refs/heads/backup-seed'] || '';
       let batch = [], bytes = 0, batches = 0;
@@ -104,11 +120,19 @@ try {
         if (!batch.length) return;
         const tree = git(['mktree'], batch.map(b => `100644 blob ${b.oid}\t${b.oid}\n`).join(''));
         const commit = git(['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', 'Bounded object transfer']);
+        // Direct blob refs make reuse exact even across unrelated trees/renames.
+        // They are technical staging refs, removed only after final validation.
         git(['push', '--quiet', '--atomic', `--force-with-lease=refs/heads/backup-seed:${parent}`, 'backup',
-          `${commit}:refs/heads/backup-seed`]);
+          `${commit}:refs/heads/backup-seed`, ...batch.map(b => `${b.oid}:refs/tags/backup-transfer/${b.oid}`)]);
+        git(['update-ref', 'refs/heads/backup-seed', commit]);
         parent = commit; batch = []; bytes = 0; batches++;
       };
-      for (const b of blobs) { if (bytes + b.size > batchSize) flush(); batch.push(b); bytes += b.size; }
+      let remaining = totalBlobBytes;
+      for (const b of blobs.sort((a, b) => b.size - a.size)) {
+        if (remaining <= batchSize) break; // Leave at most one small batch for final publication.
+        if (bytes + b.size > batchSize || batch.length >= 100) flush();
+        batch.push(b); bytes += b.size; remaining -= b.size;
+      }
       flush(); report(`Transferência inicial em ${batches} lotes concluída.`);
     }
     stage = 'preparing-transaction';
@@ -147,15 +171,32 @@ try {
       'Record successfully captured source references');
     plan('refs/heads/backup-control', control);
     stage = 'publishing-atomic-transaction';
-    git(['push', '--quiet', '--atomic', ...leases, 'backup', ...[...updates].map(([ref, oid]) => `${oid}:${ref}`)]);
+    const seed = git(['for-each-ref', '--format=%(objectname)', 'refs/heads/backup-seed']);
+    git(['push', '--quiet', '--atomic', ...leases, 'backup',
+      ...(seed ? [`${seed}:refs/heads/backup-seed`] : []),
+      ...[...updates].map(([ref, oid]) => `${oid}:${ref}`)]);
     stage = 'verifying-remote';
     const final = refs(git(['ls-remote', '--heads', '--tags', 'backup']));
     for (const [ref, oid] of updates) if (final[ref] !== oid) throw new Error('Post-push verification failed');
+    stage = 'cleaning-technical-refs';
+    // Source and history refs are never deleted; only our verified staging refs.
+    cleanupTechnical(final);
     report(`Backup validado: ${Object.keys(observed).length} referências da origem capturadas; histórico preservado.`);
   }
 } catch (error) {
   // Logs are public: never print private Git stderr, source contents, paths or credentials.
   console.error(`Backup falhou na etapa: ${stage}. O backup anterior foi preservado; consulte o guia de diagnóstico.`);
+  if (!test && ['publishing-atomic-transaction', 'verifying-remote', 'seeding-large-import'].includes(stage)) {
+    try {
+      // Git diagnostics may disclose private paths: save only inside the private backup.
+      const diagnostic = commitFiles({ 'diagnostic.json': JSON.stringify({
+        stage, at: new Date().toISOString(), message: error.message.split('\n')[0],
+        stderr: String(error.stderr || '').slice(-30000),
+      }, null, 2) + '\n' }, null, 'Private backup failure diagnostics');
+      git(['push', '--quiet', '--force', 'backup', `${diagnostic}:refs/heads/backup-diagnostics`]);
+      console.error('Detalhes técnicos salvos somente na branch privada backup-diagnostics.');
+    } catch { /* Diagnostic failure never changes captured source refs. */ }
+  }
   if (test) console.error(error.message);
   process.exitCode = 1;
 } finally {

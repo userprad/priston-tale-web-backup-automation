@@ -4,11 +4,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-const script = resolve('scripts/sync.mjs');
+import { randomBytes } from 'node:crypto';
+const script = resolve(process.env.BACKUP_SYNC_SCRIPT || 'scripts/sync.mjs');
 test('backup preserves force pushes, deleted refs, retagging, collisions; rejects atomically and recovers', () => {
   const root = mkdtempSync(join(tmpdir(), 'backup-test-'));
   const source = join(root, 'source'), destination = join(root, 'backup.git'), config = join(root, 'config.json');
-  const env = { ...process.env, BACKUP_TEST: '1', BACKUP_TEST_BATCH: '100',
+  const env = { ...process.env, BACKUP_TEST: '1', BACKUP_TEST_BATCH: '16384',
     GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
     GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' };
   const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { env, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
@@ -17,12 +18,13 @@ test('backup preserves force pushes, deleted refs, retagging, collisions; reject
     assert.equal(p.status, ok ? 0 : 1, p.stdout + p.stderr); return p.stdout;
   };
   // A failed large import may add technical seed batches; captured refs must be unchanged.
-  const refs = () => git(destination, 'show-ref').split('\n').filter(l => !l.endsWith(' refs/heads/backup-seed')).join('\n');
+  const refs = () => git(destination, 'show-ref').split('\n').filter(l => !l.endsWith(' refs/heads/backup-seed') && !l.includes(' refs/tags/backup-transfer/')).join('\n');
   try {
     execFileSync('git', ['init', '--quiet', '--initial-branch=main', source]);
     execFileSync('git', ['init', '--bare', '--quiet', destination]);
+    git(destination, 'config', 'receive.maxInputSize', '32768');
     writeFileSync(config, JSON.stringify({ source, destination }));
-    for (let i = 0; i < 5; i++) writeFileSync(join(source, `data${i}`), String(i).repeat(150));
+    for (let i = 0; i < 5; i++) writeFileSync(join(source, `data${i}`), randomBytes(15000));
     git(source, 'add', '.'); git(source, 'commit', '-qm', 'original');
     const first = git(source, 'rev-parse', 'HEAD');
     git(source, 'branch', 'gone'); git(source, 'branch', 'foo'); git(source, 'branch', 'backup-control');
@@ -31,6 +33,7 @@ test('backup preserves force pushes, deleted refs, retagging, collisions; reject
     assert.match(run(), /lotes concluída/);
     assert.equal(git(destination, 'rev-parse', 'refs/heads/source/main'), first);
     assert.equal(git(destination, 'rev-parse', 'refs/tags/source/v1'), tag);
+    assert.equal(git(destination, 'for-each-ref', '--format=%(refname)', 'refs/tags/backup-transfer/'), '');
     assert.match(run(), /sem alterações/);
     const stable = refs();
     // A missing source must never publish a successful checkpoint or delete data.
@@ -48,6 +51,7 @@ test('backup preserves force pushes, deleted refs, retagging, collisions; reject
     run(false); assert.equal(refs(), stable);
     git(destination, 'config', 'receive.denyNonFastForwards', 'false');
     run();
+    assert.equal(git(destination, 'for-each-ref', '--format=%(refname)', 'refs/tags/backup-transfer/'), '');
     assert.equal(git(destination, 'rev-parse', 'refs/heads/source/main'), rewritten);
     assert.equal(git(destination, 'rev-parse', `refs/tags/history/heads/main/${first}`), first);
     assert.equal(git(destination, 'rev-parse', `refs/tags/history/tags/v1/${tag}`), tag);
