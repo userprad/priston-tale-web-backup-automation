@@ -23,6 +23,20 @@ function git(args, input) {
       timeout: 30 * 60 * 1000, stdio: ['pipe', 'pipe', 'pipe'],
     }).trim();
 }
+function push(args) {
+  for (let attempt = 0; ; attempt++) {
+    try { return git(args); } catch (error) {
+      const specs = args.slice(args.indexOf('backup') + 1).filter(s => s.includes(':'));
+      try {
+        const current = refs(git(['ls-remote', '--heads', '--tags', 'backup']));
+        if (specs.every(s => { const [oid, ref] = s.split(':'); return (current[ref] || '') === oid; })) return;
+      } catch { /* Network may also be temporarily unavailable during reconciliation. */ }
+      if (attempt >= 2 || !/Internal Server Error|HTTP 50[234]|Connection reset|Connection timed out|remote end hung up/i.test(String(error.stderr || ''))) throw error;
+      report('Erro transitório do transporte; repetindo o lote com limite de tentativas.');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, (attempt + 1) * 3000);
+    }
+  }
+}
 function refs(text) {
   return Object.fromEntries(text.split('\n').filter(Boolean).map(line => {
     const [oid, ref] = line.split(/\s+/); return [ref, oid];
@@ -52,7 +66,7 @@ function cleanupTechnical(remote) {
   try {
     for (let i = 0; i < technical.length; i += 100) {
       const batch = technical.slice(i, i + 100);
-      git(['push', '--quiet', '--atomic', ...batch.map(ref => `--force-with-lease=${ref}:${remote[ref]}`),
+      push(['push', '--quiet', '--atomic', ...batch.map(ref => `--force-with-lease=${ref}:${remote[ref]}`),
         'backup', ...batch.map(ref => ':' + ref)]);
     }
   } catch { report('Backup íntegro; limpeza de referências técnicas será repetida na próxima execução.'); }
@@ -86,7 +100,12 @@ try {
     report('Origem acessível e sem alterações; referências do último backup verificadas.');
   } else {
     stage = 'fetching-backup';
-    if (Object.keys(remote).length) git(['fetch', '--quiet', '--no-tags', 'backup',
+    if (!oldControl && remote['refs/heads/backup-seed']) {
+      // A resumed first import needs seed commits/trees, not another multi-GB
+      // download of blobs that the full source fetch will supply next.
+      git(['fetch', '--quiet', '--no-tags', '--filter=blob:none', 'backup',
+        '+refs/heads/backup-seed:refs/heads/backup-seed']);
+    } else if (Object.keys(remote).length) git(['fetch', '--quiet', '--no-tags', 'backup',
       '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*']);
     stage = 'fetching-source';
     git(['fetch', '--quiet', '--no-tags', 'source',
@@ -104,7 +123,11 @@ try {
     // Pre-seed large imports in bounded blob batches: GitHub rejects packs above 2 GiB.
     // These synthetic commits are separate from the byte-for-byte original history.
     const incomingRefs = Object.keys(incoming);
-    const existingRefs = Object.keys(remote);
+    const sourceObjects = new Set(git(['rev-list', '--objects', '--no-object-names', ...incomingRefs]).split('\n'));
+    for (const [ref, oid] of Object.entries(remote)) {
+      if (/^refs\/tags\/backup-transfer\/[0-9a-f]{40}$/.test(ref) && sourceObjects.has(oid)) git(['update-ref', ref, oid]);
+    }
+    const existingRefs = git(['for-each-ref', '--format=%(refname)', 'refs/heads/', 'refs/tags/']).split('\n').filter(Boolean);
     const objects = git(['rev-list', '--objects', '--no-object-names', ...incomingRefs,
       ...(existingRefs.length ? ['--not', ...existingRefs] : [])]);
     const sizes = objects ? git(['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], objects + '\n') : '';
@@ -122,7 +145,7 @@ try {
         const commit = git(['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', 'Bounded object transfer']);
         // Direct blob refs make reuse exact even across unrelated trees/renames.
         // They are technical staging refs, removed only after final validation.
-        git(['push', '--quiet', '--atomic', `--force-with-lease=refs/heads/backup-seed:${parent}`, 'backup',
+        push(['push', '--quiet', '--atomic', `--force-with-lease=refs/heads/backup-seed:${parent}`, 'backup',
           `${commit}:refs/heads/backup-seed`, ...batch.map(b => `${b.oid}:refs/tags/backup-transfer/${b.oid}`)]);
         git(['update-ref', 'refs/heads/backup-seed', commit]);
         parent = commit; batch = []; bytes = 0; batches++;
@@ -172,7 +195,7 @@ try {
     plan('refs/heads/backup-control', control);
     stage = 'publishing-atomic-transaction';
     const seed = git(['for-each-ref', '--format=%(objectname)', 'refs/heads/backup-seed']);
-    git(['push', '--quiet', '--atomic', ...leases, 'backup',
+    push(['push', '--quiet', '--atomic', ...leases, 'backup',
       ...(seed ? [`${seed}:refs/heads/backup-seed`] : []),
       ...[...updates].map(([ref, oid]) => `${oid}:${ref}`)]);
     stage = 'verifying-remote';

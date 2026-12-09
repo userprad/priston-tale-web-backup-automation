@@ -23,6 +23,7 @@ test('backup preserves force pushes, deleted refs, retagging, collisions; reject
     execFileSync('git', ['init', '--quiet', '--initial-branch=main', source]);
     execFileSync('git', ['init', '--bare', '--quiet', destination]);
     git(destination, 'config', 'receive.maxInputSize', '32768');
+    git(destination, 'config', 'uploadpack.allowFilter', 'true');
     writeFileSync(config, JSON.stringify({ source, destination }));
     for (let i = 0; i < 5; i++) writeFileSync(join(source, `data${i}`), randomBytes(15000));
     git(source, 'add', '.'); git(source, 'commit', '-qm', 'original');
@@ -35,6 +36,16 @@ test('backup preserves force pushes, deleted refs, retagging, collisions; reject
     assert.equal(git(destination, 'rev-parse', 'refs/tags/source/v1'), tag);
     assert.equal(git(destination, 'for-each-ref', '--format=%(refname)', 'refs/tags/backup-transfer/'), '');
     assert.match(run(), /sem alterações/);
+    // Simulate an interrupted first import: only the seed chain and one direct
+    // staging ref were published. Resume using filtered seed fetch plus full source.
+    const stagedBlob = git(source, 'rev-parse', 'HEAD:data0');
+    for (const ref of git(destination, 'for-each-ref', '--format=%(refname)').split('\n')) {
+      if (ref !== 'refs/heads/backup-seed') git(destination, 'update-ref', '-d', ref);
+    }
+    git(destination, 'update-ref', `refs/tags/backup-transfer/${stagedBlob}`, stagedBlob);
+    run();
+    assert.equal(git(destination, 'rev-parse', 'refs/heads/source/main'), first);
+    assert.equal(git(destination, 'for-each-ref', '--format=%(refname)', 'refs/tags/backup-transfer/'), '');
     const stable = refs();
     // A missing source must never publish a successful checkpoint or delete data.
     writeFileSync(config, JSON.stringify({ source: join(root, 'missing'), destination }));
