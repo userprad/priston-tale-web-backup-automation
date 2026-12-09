@@ -1,0 +1,4 @@
+{
+  "source": "https://github.com/sungam3d/priston-tale-web.git",
+  "destination": "ssh://git@ssh.github.com:443/userprad/priston-tale-web-backup.git"
+}
