@@ -4,7 +4,7 @@ Este repositório contém somente a automação. O conteúdo do projeto original
 
 ## Operação
 
-- Agenda: a cada cinco minutos, nos minutos 2, 7, 12…57, em runner padrão `ubuntu-24.04`.
+- Agenda: a cada cinco minutos (`*/5 * * * *`), em runner padrão `ubuntu-24.04`.
 - Manual: **Actions → Backup persistente → Run workflow**, usando `main`.
 - Origem pública, lida sem token: `https://github.com/sungam3d/priston-tale-web.git`.
 - Destino: chave SSH exclusiva, com escrita em somente um repositório; secret criptografado `BACKUP_SSH_KEY`. A chave não tem vencimento programado. Revogue-a se houver suspeita de exposição.
